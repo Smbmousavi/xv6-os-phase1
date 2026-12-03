@@ -88,6 +88,12 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+#ifdef SCHEDULER_MLFQ
+  int queue;
+  int wait_ticks;
+  int burst_time;
+  int confidence;
+#endif
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

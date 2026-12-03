@@ -7,6 +7,11 @@
 #include "defs.h"
 #include "pinfo.h"
 
+#ifdef SCHEDULER_MLFQ
+#define RR_QUEUE 1
+#define FCFS_QUEUE 3
+#endif
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -125,6 +130,12 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+#ifdef SCHEDULER_MLFQ
+  p->queue = FCFS_QUEUE;
+  p->wait_ticks = 0;
+  p->burst_time = 2;
+  p->confidence = 50;
+#endif
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -223,6 +234,9 @@ userinit(void)
 
   p = allocproc();
   initproc = p;
+#ifdef SCHEDULER_MLFQ
+  p->queue = RR_QUEUE;
+#endif
 
   p->cwd = namei("/");
 
@@ -299,6 +313,10 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+#ifdef SCHEDULER_MLFQ
+  if (p == initproc)
+    np->queue = RR_QUEUE;
+#endif
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -679,6 +697,12 @@ proc_getprocs(uint64 addr, int max)
     row->pid = p->pid;
     row->state = p->state;
     row->sz = p->sz;
+#ifdef SCHEDULER_MLFQ
+    row->queue = p->queue;
+    row->wait_ticks = p->wait_ticks;
+    row->burst_time = p->burst_time;
+    row->confidence = p->confidence;
+#endif
     safestrcpy(row->name, p->name, sizeof(row->name));
     release(&p->lock);
 
