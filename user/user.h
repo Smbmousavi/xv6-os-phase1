@@ -1,3 +1,5 @@
+#include "kernel/pinfo.h"
+
 #define SBRK_ERROR ((char *)-1)
 
 struct stat;
@@ -21,6 +23,7 @@ int mkdir(const char *);
 int chdir(const char *);
 int dup(int);
 int getpid(void);
+int getprocs(struct pinfo *buf, int max);
 char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);

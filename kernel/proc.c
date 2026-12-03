@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pinfo.h"
 
 struct cpu cpus[NCPU];
 
@@ -638,6 +639,64 @@ killed(struct proc *p)
   k = p->killed;
   release(&p->lock);
   return k;
+}
+
+int
+proc_getprocs(uint64 addr, int max)
+{
+  struct proc *caller = myproc();
+  struct pinfo *rows;
+  int count = 0;
+
+  if (max < 0)
+    return -1;
+  if (max == 0)
+    return 0;
+  if (addr == 0)
+    return -1;
+  if (max > NPROC)
+    max = NPROC;
+
+  _Static_assert(NPROC * sizeof(struct pinfo) <= PGSIZE,
+                 "pinfo array must fit in one page");
+
+  rows = kalloc();
+  if (rows == 0)
+    return -1;
+  memset(rows, 0, max * sizeof(*rows));
+
+  acquire(&wait_lock);
+  for (struct proc *p = proc; p < &proc[NPROC] && count < max; p++) {
+    acquire(&p->lock);
+    if (p->state == UNUSED) {
+      release(&p->lock);
+      continue;
+    }
+
+    struct proc *parent = p->parent;
+    struct pinfo *row = &rows[count];
+
+    row->pid = p->pid;
+    row->state = p->state;
+    row->sz = p->sz;
+    safestrcpy(row->name, p->name, sizeof(row->name));
+    release(&p->lock);
+
+    if (parent != 0) {
+      acquire(&parent->lock);
+      row->ppid = parent->pid;
+      release(&parent->lock);
+    }
+    count++;
+  }
+  release(&wait_lock);
+
+  if (copyout(caller->pagetable, caller->sz, addr, (char *)rows,
+              count * sizeof(*rows)) < 0)
+    count = -1;
+
+  kfree(rows);
+  return count;
 }
 
 // Copy to either a user address, or kernel address,
