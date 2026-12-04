@@ -10,6 +10,10 @@
 #ifdef SCHEDULER_MLFQ
 #define RR_QUEUE 1
 #define FCFS_QUEUE 3
+#define RR_QUANTUM 5
+
+static struct spinlock mlfq_lock;
+static int next_slot[FCFS_QUEUE + 1];
 #endif
 
 struct cpu cpus[NCPU];
@@ -57,6 +61,9 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHEDULER_MLFQ
+  initlock(&mlfq_lock, "mlfq");
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -135,6 +142,7 @@ found:
   p->wait_ticks = 0;
   p->burst_time = 2;
   p->confidence = 50;
+  p->rr_ticks = 0;
 #endif
 
   // Allocate a trapframe page.
@@ -437,6 +445,40 @@ kwait(uint64 addr)
   }
 }
 
+#ifdef SCHEDULER_MLFQ
+static struct proc *
+pick_mlfq(void)
+{
+  acquire(&mlfq_lock);
+  for (int queue = RR_QUEUE; queue <= FCFS_QUEUE; queue++) {
+    for (int offset = 0; offset < NPROC; offset++) {
+      int slot = (next_slot[queue] + offset) % NPROC;
+      struct proc *p = &proc[slot];
+
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->queue == queue) {
+        next_slot[queue] = (slot + 1) % NPROC;
+        release(&mlfq_lock);
+        return p;
+      }
+      release(&p->lock);
+    }
+  }
+  release(&mlfq_lock);
+  return 0;
+}
+#endif
+
+static void
+runproc(struct cpu *c, struct proc *p)
+{
+  p->state = RUNNING;
+  c->proc = p;
+  swtch(&c->context, &p->context);
+  c->intena = 0;
+  c->proc = 0;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -461,26 +503,24 @@ scheduler(void)
     intr_off();
 
     int found = 0;
+#ifdef SCHEDULER_MLFQ
+    p = pick_mlfq();
+    if (p != 0) {
+      p->rr_ticks = 0;
+      runproc(c, p);
+      release(&p->lock);
+      found = 1;
+    }
+#else
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
+        runproc(c, p);
         found = 1;
       }
       release(&p->lock);
     }
+#endif
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
@@ -513,6 +553,22 @@ sched(void)
   intena = mycpu()->intena;
   swtch(&p->context, &mycpu()->context);
   mycpu()->intena = intena;
+}
+
+int
+scheduler_tick(void)
+{
+#ifdef SCHEDULER_MLFQ
+  struct proc *p = myproc();
+  int should_yield;
+
+  acquire(&p->lock);
+  should_yield = p->queue != RR_QUEUE || ++p->rr_ticks >= RR_QUANTUM;
+  release(&p->lock);
+  return should_yield;
+#else
+  return 1;
+#endif
 }
 
 // Give up the CPU for one scheduling round.

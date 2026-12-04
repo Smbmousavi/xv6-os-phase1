@@ -93,6 +93,7 @@ struct proc {
   int wait_ticks;
   int burst_time;
   int confidence;
+  int rr_ticks;
 #endif
 
   // wait_lock must be held when using this:
