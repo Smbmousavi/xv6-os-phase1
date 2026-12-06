@@ -108,6 +108,7 @@ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
 int             proc_getprocs(uint64, int);
 int             proc_setsjf(int, int, int);
+int             proc_setnice(int, int);
 
 // swtch.S
 void            swtch(struct context*, struct context*);

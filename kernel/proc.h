@@ -88,6 +88,13 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  int nice;
+  int weight;
+  uint64 vruntime;
+#ifdef SCHEDULER_CFS
+  uint cfs_slice;
+  uint cfs_ticks;
+#endif
 #ifdef SCHEDULER_MLFQ
   int queue;
   int wait_ticks;

@@ -19,6 +19,30 @@ static uint64 scheduler_ticks;
 static uint64 enqueue_order;
 #endif
 
+#define CFS_MIN_NICE (-20)
+#define CFS_MAX_NICE 19
+#define CFS_NICE_0_WEIGHT 1024
+
+#ifdef SCHEDULER_CFS
+#define CFS_PERIOD 12
+#define CFS_MIN_SLICE 2
+#define CFS_SCALE 1000
+
+static struct spinlock cfs_lock;
+static uint64 cfs_min_vruntime;
+#endif
+
+static const int nice_weights[] = {
+  88761, 71755, 56483, 46273, 36291,
+  29154, 23254, 18705, 14949, 11916,
+  9548, 7620, 6100, 4904, 3906,
+  3121, 2501, 1991, 1586, 1277,
+  CFS_NICE_0_WEIGHT, 820, 655, 526, 423,
+  335, 272, 215, 172, 137,
+  110, 87, 70, 56, 45,
+  36, 29, 23, 18, 15,
+};
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -66,6 +90,9 @@ procinit(void)
   initlock(&wait_lock, "wait_lock");
 #ifdef SCHEDULER_MLFQ
   initlock(&mlfq_lock, "mlfq");
+#endif
+#ifdef SCHEDULER_CFS
+  initlock(&cfs_lock, "cfs");
 #endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
@@ -140,6 +167,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->nice = 0;
+  p->weight = CFS_NICE_0_WEIGHT;
+  p->vruntime = 0;
 #ifdef SCHEDULER_MLFQ
   p->queue = FCFS_QUEUE;
   p->wait_ticks = 0;
@@ -284,6 +314,13 @@ make_runnable(struct proc *p)
 #ifdef SCHEDULER_MLFQ
   p->wait_ticks = 0;
   record_queue_entry(p);
+#endif
+#ifdef SCHEDULER_CFS
+  if (p->state != RUNNING) {
+    uint64 floor = __atomic_load_n(&cfs_min_vruntime, __ATOMIC_RELAXED);
+    if (p->vruntime < floor)
+      p->vruntime = floor;
+  }
 #endif
   p->state = RUNNABLE;
 }
@@ -621,6 +658,71 @@ pick_mlfq(void)
 }
 #endif
 
+#ifdef SCHEDULER_CFS
+struct cfs_snapshot {
+  struct proc *next;
+  uint64 next_vruntime;
+  int next_pid;
+  uint next_weight;
+  uint total_weight;
+};
+
+static struct cfs_snapshot
+scan_cfs(void)
+{
+  struct cfs_snapshot result = {0};
+  uint64 minimum = ~(uint64)0;
+
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == RUNNING) {
+      result.total_weight += p->weight;
+      if (p->vruntime < minimum)
+        minimum = p->vruntime;
+    }
+    if (p->state == RUNNABLE &&
+        (result.next == 0 || p->vruntime < result.next_vruntime ||
+         (p->vruntime == result.next_vruntime && p->pid < result.next_pid))) {
+      result.next = p;
+      result.next_vruntime = p->vruntime;
+      result.next_pid = p->pid;
+      result.next_weight = p->weight;
+    }
+    release(&p->lock);
+  }
+
+  if (result.total_weight != 0 &&
+      minimum > __atomic_load_n(&cfs_min_vruntime, __ATOMIC_RELAXED))
+    __atomic_store_n(&cfs_min_vruntime, minimum, __ATOMIC_RELAXED);
+
+  return result;
+}
+
+static struct proc *
+pick_cfs(void)
+{
+  acquire(&cfs_lock);
+  struct cfs_snapshot ready = scan_cfs();
+  struct proc *p = ready.next;
+
+  if (p != 0) {
+    acquire(&p->lock);
+    if (p->state != RUNNABLE || p->pid != ready.next_pid) {
+      release(&p->lock);
+      p = 0;
+    } else {
+      uint total = ready.total_weight - ready.next_weight + p->weight;
+      uint slice = (CFS_PERIOD * p->weight + total / 2) / total;
+      p->cfs_slice = slice < CFS_MIN_SLICE ? CFS_MIN_SLICE : slice;
+      p->cfs_ticks = 0;
+    }
+  }
+
+  release(&cfs_lock);
+  return p;
+}
+#endif
+
 static void
 runproc(struct cpu *c, struct proc *p)
 {
@@ -658,10 +760,16 @@ scheduler(void)
     intr_off();
 
     int found = 0;
+#if defined(SCHEDULER_MLFQ) || defined(SCHEDULER_CFS)
 #ifdef SCHEDULER_MLFQ
     p = pick_mlfq();
+#else
+    p = pick_cfs();
+#endif
     if (p != 0) {
+#ifdef SCHEDULER_MLFQ
       p->rr_ticks = 0;
+#endif
       runproc(c, p);
       release(&p->lock);
       found = 1;
@@ -731,6 +839,18 @@ scheduler_tick(void)
   if (should_yield && used == RR_QUANTUM)
     printk("rr: pid %d ran %d ticks\n", pid, used);
 #endif
+  return should_yield;
+#elif defined(SCHEDULER_CFS)
+  struct proc *p = myproc();
+
+  acquire(&p->lock);
+  p->vruntime += (uint64)CFS_NICE_0_WEIGHT * CFS_SCALE / p->weight;
+  int should_yield = ++p->cfs_ticks >= p->cfs_slice;
+  release(&p->lock);
+
+  acquire(&cfs_lock);
+  scan_cfs();
+  release(&cfs_lock);
   return should_yield;
 #else
   return 1;
@@ -946,6 +1066,25 @@ proc_getprocs(uint64 addr, int max)
 }
 
 int
+proc_setnice(int pid, int nice)
+{
+  if (pid <= 0 || nice < CFS_MIN_NICE || nice > CFS_MAX_NICE)
+    return -1;
+
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
+      p->nice = nice;
+      p->weight = nice_weights[nice - CFS_MIN_NICE];
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
+int
 proc_setsjf(int pid, int burst_time, int confidence)
 {
 #ifdef SCHEDULER_MLFQ
@@ -1030,6 +1169,9 @@ procdump(void)
     else
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
+#ifdef SCHEDULER_CFS
+    printk(" nice %d vruntime %lu", p->nice, p->vruntime);
+#endif
     printk("\n");
   }
 }

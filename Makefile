@@ -70,8 +70,10 @@ ifeq ($(SCHEDULER),RR)
 CFLAGS += -DSCHEDULER_RR
 else ifeq ($(SCHEDULER),MLFQ)
 CFLAGS += -DSCHEDULER_MLFQ
+else ifeq ($(SCHEDULER),CFS)
+CFLAGS += -DSCHEDULER_CFS
 else
-$(error SCHEDULER must be RR or MLFQ)
+$(error SCHEDULER must be RR, MLFQ, or CFS)
 endif
 CFLAGS += -march=rv64gc
 CFLAGS += -std=gnu99
@@ -161,6 +163,7 @@ UPROGS=\
 	$U/_ps\
 	$U/_getprocstest\
 	$U/_mlfqtest\
+	$U/_cfstest\
 	$U/_sync\
 
 fs.img: mkfs/mkfs README $(UPROGS)

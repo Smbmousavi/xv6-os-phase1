@@ -45,6 +45,16 @@ sys_setsjf(void)
 }
 
 uint64
+sys_setnice(void)
+{
+  int pid, nice;
+
+  argint(0, &pid);
+  argint(1, &nice);
+  return proc_setnice(pid, nice);
+}
+
+uint64
 sys_fork(void)
 {
   return kfork();

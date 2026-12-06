@@ -25,6 +25,7 @@ int dup(int);
 int getpid(void);
 int getprocs(struct pinfo *buf, int max);
 int setsjf(int pid, int burst_time, int confidence);
+int setnice(int pid, int nice);
 char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
