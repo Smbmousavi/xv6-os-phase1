@@ -169,8 +169,10 @@ clockintr()
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
+    scheduler_clock_tick();
     wakeup(&ticks);
     release(&tickslock);
+    scheduler_age();
   }
 
   // ask for the next timer interrupt. this also clears

@@ -9,11 +9,14 @@
 
 #ifdef SCHEDULER_MLFQ
 #define RR_QUEUE 1
+#define SJF_QUEUE 2
 #define FCFS_QUEUE 3
 #define RR_QUANTUM 5
 
 static struct spinlock mlfq_lock;
-static int next_slot[FCFS_QUEUE + 1];
+static int rr_next;
+static uint64 scheduler_ticks;
+static uint64 enqueue_order;
 #endif
 
 struct cpu cpus[NCPU];
@@ -234,6 +237,57 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
   uvmfree(pagetable, sz);
 }
 
+void
+scheduler_clock_tick(void)
+{
+#ifdef SCHEDULER_MLFQ
+  __atomic_add_fetch(&scheduler_ticks, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+#ifdef SCHEDULER_MLFQ
+static void
+record_queue_entry(struct proc *p)
+{
+  p->queue_enter_tick = __atomic_load_n(&scheduler_ticks, __ATOMIC_RELAXED);
+  p->queue_enter_order = __atomic_fetch_add(&enqueue_order, 1, __ATOMIC_RELAXED);
+}
+#endif
+
+void
+scheduler_age(void)
+{
+#ifdef SCHEDULER_MLFQ
+  uint64 now = __atomic_load_n(&scheduler_ticks, __ATOMIC_RELAXED);
+
+  acquire(&mlfq_lock);
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue_enter_tick < now) {
+      if (p->wait_ticks < AGING_THRESHOLD)
+        p->wait_ticks++;
+      if (p->queue > RR_QUEUE && p->wait_ticks == AGING_THRESHOLD) {
+        p->queue--;
+        p->wait_ticks = 0;
+        record_queue_entry(p);
+      }
+    }
+    release(&p->lock);
+  }
+  release(&mlfq_lock);
+#endif
+}
+
+static void
+make_runnable(struct proc *p)
+{
+#ifdef SCHEDULER_MLFQ
+  p->wait_ticks = 0;
+  record_queue_entry(p);
+#endif
+  p->state = RUNNABLE;
+}
+
 // Set up first user process.
 void
 userinit(void)
@@ -248,7 +302,7 @@ userinit(void)
 
   p->cwd = namei("/");
 
-  p->state = RUNNABLE;
+  make_runnable(p);
 
   release(&p->lock);
 }
@@ -325,7 +379,7 @@ kfork(void)
   if (p == initproc)
     np->queue = RR_QUEUE;
 #endif
-  np->state = RUNNABLE;
+  make_runnable(np);
   release(&np->lock);
 
   return pid;
@@ -446,32 +500,133 @@ kwait(uint64 addr)
 }
 
 #ifdef SCHEDULER_MLFQ
+struct sjf_candidate {
+  int slot;
+  int pid;
+  int burst_time;
+  int confidence;
+};
+
+static uint32 sjf_state = 1;
+
+static uint
+sjf_random(void)
+{
+  sjf_state = 1664525U * sjf_state + 1013904223U;
+  return (sjf_state >> 8) % 100;
+}
+
+static struct proc *
+pick_sjf(void)
+{
+  struct sjf_candidate candidates[NPROC];
+  int count = 0;
+
+  for (int slot = 0; slot < NPROC; slot++) {
+    struct proc *p = &proc[slot];
+
+    acquire(&p->lock);
+    if (p->state != RUNNABLE || p->queue != SJF_QUEUE) {
+      release(&p->lock);
+      continue;
+    }
+    struct sjf_candidate candidate = {
+      .slot = slot,
+      .pid = p->pid,
+      .burst_time = p->burst_time,
+      .confidence = p->confidence,
+    };
+    release(&p->lock);
+
+    int pos = count;
+    while (pos > 0) {
+      struct sjf_candidate prev = candidates[pos - 1];
+      if (prev.burst_time < candidate.burst_time ||
+          (prev.burst_time == candidate.burst_time && prev.pid < candidate.pid))
+        break;
+      candidates[pos] = prev;
+      pos--;
+    }
+    candidates[pos] = candidate;
+    count++;
+  }
+
+  for (int i = 0; i < count; i++) {
+    struct sjf_candidate *candidate = &candidates[i];
+    if (i + 1 < count && sjf_random() > (uint)candidate->confidence)
+      continue;
+
+    struct proc *p = &proc[candidate->slot];
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue == SJF_QUEUE && p->pid == candidate->pid)
+      return p;
+    release(&p->lock);
+  }
+
+  return 0;
+}
+
+static struct proc *
+pick_fcfs(void)
+{
+  struct proc *oldest = 0;
+  uint64 tick = 0;
+  uint64 order = 0;
+
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue == FCFS_QUEUE &&
+        (oldest == 0 || p->queue_enter_tick < tick ||
+         (p->queue_enter_tick == tick && p->queue_enter_order < order))) {
+      oldest = p;
+      tick = p->queue_enter_tick;
+      order = p->queue_enter_order;
+    }
+    release(&p->lock);
+  }
+
+  if (oldest != 0) {
+    acquire(&oldest->lock);
+    if (oldest->state == RUNNABLE && oldest->queue == FCFS_QUEUE)
+      return oldest;
+    release(&oldest->lock);
+  }
+  return 0;
+}
+
 static struct proc *
 pick_mlfq(void)
 {
   acquire(&mlfq_lock);
-  for (int queue = RR_QUEUE; queue <= FCFS_QUEUE; queue++) {
-    for (int offset = 0; offset < NPROC; offset++) {
-      int slot = (next_slot[queue] + offset) % NPROC;
-      struct proc *p = &proc[slot];
 
-      acquire(&p->lock);
-      if (p->state == RUNNABLE && p->queue == queue) {
-        next_slot[queue] = (slot + 1) % NPROC;
-        release(&mlfq_lock);
-        return p;
-      }
-      release(&p->lock);
+  for (int offset = 0; offset < NPROC; offset++) {
+    int slot = (rr_next + offset) % NPROC;
+    struct proc *p = &proc[slot];
+
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue == RR_QUEUE) {
+      rr_next = (slot + 1) % NPROC;
+      release(&mlfq_lock);
+      return p;
     }
+    release(&p->lock);
   }
+
+  struct proc *p = pick_sjf();
+  if (p == 0)
+    p = pick_fcfs();
+
   release(&mlfq_lock);
-  return 0;
+  return p;
 }
 #endif
 
 static void
 runproc(struct cpu *c, struct proc *p)
 {
+#ifdef SCHEDULER_MLFQ
+  p->wait_ticks = 0;
+#endif
   p->state = RUNNING;
   c->proc = p;
   swtch(&c->context, &p->context);
@@ -563,8 +718,19 @@ scheduler_tick(void)
   int should_yield;
 
   acquire(&p->lock);
-  should_yield = p->queue != RR_QUEUE || ++p->rr_ticks >= RR_QUANTUM;
+  if (p->queue == RR_QUEUE)
+    should_yield = ++p->rr_ticks >= RR_QUANTUM;
+  else
+    should_yield = p->queue != FCFS_QUEUE;
+#ifdef MLFQ_RR_TRACE
+  int used = p->rr_ticks;
+  int pid = p->pid;
+#endif
   release(&p->lock);
+#ifdef MLFQ_RR_TRACE
+  if (should_yield && used == RR_QUANTUM)
+    printk("rr: pid %d ran %d ticks\n", pid, used);
+#endif
   return should_yield;
 #else
   return 1;
@@ -577,7 +743,7 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
-  p->state = RUNNABLE;
+  make_runnable(p);
   sched();
   release(&p->lock);
 }
@@ -662,7 +828,7 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
-        p->state = RUNNABLE;
+        make_runnable(p);
       }
     }
     release(&p->lock);
@@ -686,7 +852,7 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
-        p->state = RUNNABLE;
+        make_runnable(p);
       }
       release(&p->lock);
       return 0;
@@ -777,6 +943,33 @@ proc_getprocs(uint64 addr, int max)
 
   kfree(rows);
   return count;
+}
+
+int
+proc_setsjf(int pid, int burst_time, int confidence)
+{
+#ifdef SCHEDULER_MLFQ
+  struct proc *caller = myproc();
+
+  if (pid <= 0 || burst_time <= 0 || confidence < 0 || confidence > 100)
+    return -1;
+
+  acquire(&wait_lock);
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE &&
+        (p == caller || p->parent == caller)) {
+      p->burst_time = burst_time;
+      p->confidence = confidence;
+      release(&p->lock);
+      release(&wait_lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+#endif
+  return -1;
 }
 
 // Copy to either a user address, or kernel address,

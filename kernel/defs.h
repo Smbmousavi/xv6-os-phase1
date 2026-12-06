@@ -100,11 +100,14 @@ void            userinit(void);
 int             kwait(uint64);
 void            wakeup(void*);
 int             scheduler_tick(void);
+void            scheduler_clock_tick(void);
+void            scheduler_age(void);
 void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
 int             proc_getprocs(uint64, int);
+int             proc_setsjf(int, int, int);
 
 // swtch.S
 void            swtch(struct context*, struct context*);

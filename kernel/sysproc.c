@@ -34,6 +34,17 @@ sys_getprocs(void)
 }
 
 uint64
+sys_setsjf(void)
+{
+  int pid, burst_time, confidence;
+
+  argint(0, &pid);
+  argint(1, &burst_time);
+  argint(2, &confidence);
+  return proc_setsjf(pid, burst_time, confidence);
+}
+
+uint64
 sys_fork(void)
 {
   return kfork();

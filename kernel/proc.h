@@ -94,6 +94,8 @@ struct proc {
   int burst_time;
   int confidence;
   int rr_ticks;
+  uint64 queue_enter_tick;
+  uint64 queue_enter_order;
 #endif
 
   // wait_lock must be held when using this:
